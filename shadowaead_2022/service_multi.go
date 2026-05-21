@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-shadowsocks"
@@ -31,6 +32,12 @@ var _ shadowsocks.MultiService[int] = (*MultiService[int])(nil)
 type MultiService[U comparable] struct {
 	*Service
 
+	// mu guards the uPSK/uPSKHash/uCipher maps. Added by the milou fork:
+	// upstream built them once at construction, but milou calls
+	// UpdateUsers at runtime for hot reload, racing the connection /
+	// packet readers. UpdateUsers swaps them under the write lock; the
+	// readers snapshot under the read lock.
+	mu       sync.RWMutex
 	uPSK     map[U][]byte
 	uPSKHash map[[aes.BlockSize]byte]U
 	uCipher  map[U]cipher.Block
@@ -94,9 +101,11 @@ func (s *MultiService[U]) UpdateUsers(userList []U, keyList [][]byte) error {
 		}
 	}
 
+	s.mu.Lock()
 	s.uPSK = uPSK
 	s.uPSKHash = uPSKHash
 	s.uCipher = uCipher
+	s.mu.Unlock()
 	return nil
 }
 
@@ -124,6 +133,13 @@ func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, meta
 }
 
 func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, metadata M.Metadata, handshakeReader io.Reader, handshakeSuccess func()) error {
+	// milou fork: snapshot the user maps under the read lock — UpdateUsers
+	// swaps them at runtime for hot reload (see the struct comment).
+	s.mu.RLock()
+	uPSKMap := s.uPSK
+	uPSKHashMap := s.uPSKHash
+	s.mu.RUnlock()
+
 	requestHeader := make([]byte, s.keySaltLength+aes.BlockSize+shadowaead.Overhead+RequestHeaderFixedChunkLength)
 	var (
 		n   int
@@ -163,9 +179,9 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 
 	var user U
 	var uPSK []byte
-	if u, loaded := s.uPSKHash[_eiHeader]; loaded {
+	if u, loaded := uPSKHashMap[_eiHeader]; loaded {
 		user = u
-		uPSK = s.uPSK[u]
+		uPSK = uPSKMap[u]
 	} else {
 		return ErrInvalidRequest
 	}
@@ -267,6 +283,14 @@ func (s *MultiService[U]) NewPacket(ctx context.Context, conn N.PacketConn, buff
 }
 
 func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buffer *buf.Buffer, metadata M.Metadata) error {
+	// milou fork: snapshot the user maps under the read lock — UpdateUsers
+	// swaps them at runtime for hot reload (see the struct comment).
+	s.mu.RLock()
+	uPSKMap := s.uPSK
+	uPSKHashMap := s.uPSKHash
+	uCipherMap := s.uCipher
+	s.mu.RUnlock()
+
 	if buffer.Len() < PacketMinimalHeaderSize {
 		return ErrPacketTooShort
 	}
@@ -281,9 +305,9 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 
 	var user U
 	var uPSK []byte
-	if u, loaded := s.uPSKHash[_eiHeader]; loaded {
+	if u, loaded := uPSKHashMap[_eiHeader]; loaded {
 		user = u
-		uPSK = s.uPSK[u]
+		uPSK = uPSKMap[u]
 	} else {
 		return E.New("invalid request")
 	}
@@ -375,7 +399,7 @@ process:
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
-		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, s.uCipher[user]}
+		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, uCipherMap[user]}
 	})
 	return nil
 }
